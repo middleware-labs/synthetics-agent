@@ -69,11 +69,14 @@ type Config struct {
 type Worker struct {
 	cfg          *Config
 	pulsarClient *ws.Client
-	topic        string
-	_checks      map[string]*CheckState
-	consumer     ws.Consumer
-	messages     map[string]*ws.Msg
-	messagesLock sync.Mutex
+	// unsubscribeRetryDelay is the pause before UnsubscribeUpdates reconnects; zero
+	// means 5s.
+	unsubscribeRetryDelay time.Duration
+	topic                 string
+	_checks               map[string]*CheckState
+	consumer              ws.Consumer
+	messages              map[string]*ws.Msg
+	messagesLock          sync.Mutex
 }
 
 // New creates a new worker
@@ -121,22 +124,41 @@ func (w *Worker) Run() {
 	w.SubscribeUpdates(w.topic, w.cfg.Token)
 }
 
+// UnsubscribeUpdates listens on the location's -unsubscribe topic, where agents tell
+// each other which checks they have taken, and reconnects after any error.
+//
+// The subscription name is chosen once per process. ws-mq-bridge keeps a durable queue
+// per subscription name, bound to every message on the topic, so taking a new name on
+// each reconnect left a queue behind every time that nothing read again and that kept
+// collecting a copy of every message.
 func (w *Worker) UnsubscribeUpdates(topic string, token string) {
-	// instanceId := strings.ToLower(os.Getenv("HOSTNAME"))
-	consumerName := "unsubscribe-" + w.cfg.Hostname + "-" +
-		strconv.FormatInt(time.Now().UTC().Unix(), 10)
+	consumerName := unsubscribeConsumerName(w.cfg.Hostname, time.Now())
+	for {
+		w.consumeUnsubscribes(topic, token, consumerName)
+		delay := w.unsubscribeRetryDelay
+		if delay == 0 {
+			delay = 5 * time.Second
+		}
+		time.Sleep(delay)
+	}
+}
 
+// unsubscribeConsumerName names the -unsubscribe subscription of one process: the
+// start time keeps two processes on the same host apart.
+func unsubscribeConsumerName(hostname string, start time.Time) string {
+	return "unsubscribe-" + hostname + "-" + strconv.FormatInt(start.UTC().Unix(), 10)
+}
+
+// consumeUnsubscribes subscribes as consumerName and handles messages until the
+// subscription fails.
+func (w *Worker) consumeUnsubscribes(topic, token, consumerName string) {
 	consumer, err := w.pulsarClient.Consumer("persistent/public/default/"+topic+"-unsubscribe", consumerName, ws.Params{
 		"subscriptionType": "Exclusive",
 		"consumerName":     consumerName,
 		"token":            token,
 	})
-
 	if err != nil {
 		slog.Error("failed to subscribe", slog.String("error", err.Error()))
-		timer := time.NewTimer(time.Second * 5)
-		<-timer.C
-		w.UnsubscribeUpdates(topic, token)
 		return
 	}
 
@@ -147,10 +169,6 @@ func (w *Worker) UnsubscribeUpdates(topic string, token string) {
 		if err != nil {
 			slog.Error("failed to consume", slog.String("error", err.Error()))
 			consumer.Close()
-
-			timer := time.NewTimer(time.Second * 5)
-			<-timer.C
-			w.UnsubscribeUpdates(topic, token)
 			return
 		}
 
