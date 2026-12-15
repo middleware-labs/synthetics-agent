@@ -253,8 +253,8 @@ func main() {
 	// 				Region:     syntheticCheck.Locations,
 	// 				TestId:     fmt.Sprintf("%s-%s-%s", string(syntheticCheck.Uid), "india", "hash"),
 	// 			}
-	// 			browserChecker.CmdArgs = commandArgs
-	// 			_ = browserChecker.Check()
+	// 			(each run passes its own commandArgs)
+	// 			_ = browserChecker.Check(commandArgs)
 	// 			// cs.finishCheckRequest(testStatus, browserChecker.getTimers(), browserChecker.getAttrs())
 	// 		}
 	// 	}(browser)

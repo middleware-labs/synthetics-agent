@@ -251,7 +251,7 @@ func (cs *CheckState) fire(logs *[]string) error {
 		for browser, devices := range browsers {
 			for _, device := range devices {
 				wg.Add(1)
-				go func(browser string) {
+				go func(browser, device string) {
 					defer wg.Done()
 					commandArgs := CommandArgs{
 						CaptureEndpoint: captureEndpoint,
@@ -261,12 +261,13 @@ func (cs *CheckState) fire(logs *[]string) error {
 						Region:          c.Locations,
 						TestId:          fmt.Sprintf("%s-%s-%d-%s-%s", string(c.Uid), cs.location, time.Now().Unix(), browser, device),
 					}
-					browserChecker.CmdArgs = commandArgs
-					slog.Info("Test started. TestID: %s", slog.String("testId", commandArgs.TestId), browser, device)
-					_ = browserChecker.Check()
-					slog.Info("Test invoked. TestID: %s", slog.String("testId", commandArgs.TestId))
-
-				}(browser)
+					// Each run's own arguments: they were set on the shared
+					// checker, so concurrent runs overwrote each other and one
+					// browser/device started twice while another never ran.
+					slog.Info("Test started", slog.String("testId", commandArgs.TestId), slog.String("browser", browser), slog.String("device", device))
+					_ = browserChecker.Check(commandArgs)
+					slog.Info("Test invoked", slog.String("testId", commandArgs.TestId))
+				}(browser, device)
 			}
 		}
 		*logs = append(*logs, fmt.Sprintf("%s fire() started 8", time.Now().String()))
