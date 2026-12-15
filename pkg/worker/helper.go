@@ -26,7 +26,7 @@ type SyntheticsModel struct {
 	AccountKey       string                   `json:"account_key"`
 	AccountUID       string                   `json:"account_uid"`
 	Details          map[string]interface{}   `json:"details"`
-	Result     	     map[string]interface{}	  `json:"result"`
+	Result           map[string]interface{}   `json:"result"`
 	IsPreviewRequest bool                     `json:"is_preview_request"`
 }
 
@@ -96,6 +96,19 @@ type SyntheticsRequestOptions struct {
 	Language                  string                  `json:"language"`
 	DisableCors               bool                    `json:"disable_cors"`
 	DisableCSP                bool                    `json:"disable_csp"`
+	// Browser tests: URL patterns never loaded (one a line), request and
+	// response bodies kept in the HAR, and a failed run tried again.
+	BlockedRequests string           `json:"blocked_requests"`
+	CapturePayloads bool             `json:"capture_payloads"`
+	FastRetry       FastRetryOptions `json:"fast_retry"`
+}
+
+// FastRetryOptions runs a failed browser test again, in a fresh browser,
+// before reporting it. Kept apart from AlertConditionsOptions, whose
+// retry_count every saved test carries but which never retried a run.
+type FastRetryOptions struct {
+	Count      int `json:"count"`
+	IntervalMs int `json:"interval_ms"`
 }
 
 // BrowserPayloadOptions holds a browser test's {{NAME}} variables. Bifrost

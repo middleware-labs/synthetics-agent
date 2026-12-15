@@ -107,3 +107,64 @@ func TestFireStartsEveryBrowserAndDevice(t *testing.T) {
 		}
 	}
 }
+
+// The browser test options the worker reads reach browser-hub under the
+// worker's names.
+func TestBrowserCheckerSendsBrowserTestOptions(t *testing.T) {
+	var got struct {
+		Args map[string]json.RawMessage `json:"args"`
+	}
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			t.Errorf("decode payload: %v", err)
+		}
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	}))
+	defer hub.Close()
+	t.Setenv("BROWSER_HUB_URL", hub.URL)
+
+	check := SyntheticCheck{}
+	check.Request.BlockedRequests = "*.doubleclick.net/*\nanalytics.example.com"
+	check.Request.CapturePayloads = true
+	check.Request.FastRetry = FastRetryOptions{Count: 2, IntervalMs: 500}
+	check.Request.HTTPPayload.Proxy.URL = "http://proxy.example:3128"
+	if res := NewBrowserChecker(check).Check(CommandArgs{Browser: "firefox", Device: "laptop", TestId: "t1"}); res.status != testStatusOK {
+		t.Fatalf("Check() = {%q, %q}, want ok", res.status, res.msg)
+	}
+
+	want := map[string]string{
+		"browser":         `"firefox"`,
+		"blockedRequests": `"*.doubleclick.net/*\nanalytics.example.com"`,
+		"capturePayloads": `true`,
+		"retry":           `{"count":2,"intervalMs":500}`,
+		"proxy-server":    `"http://proxy.example:3128"`,
+	}
+	for key, value := range want {
+		if string(got.Args[key]) != value {
+			t.Errorf("args[%q] = %s, want %s", key, got.Args[key], value)
+		}
+	}
+}
+
+// A check saved before these options sends them off: no blocked requests,
+// no payloads, no retry.
+func TestBrowserCheckerOptionsDefaultOff(t *testing.T) {
+	var got struct {
+		Args map[string]json.RawMessage `json:"args"`
+	}
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&got)
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	}))
+	defer hub.Close()
+	t.Setenv("BROWSER_HUB_URL", hub.URL)
+
+	var check SyntheticCheck
+	if err := json.Unmarshal([]byte(`{"request":{"alert_conditions":{"retry_count":1,"retry_interval_seconds":300}}}`), &check); err != nil {
+		t.Fatal(err)
+	}
+	NewBrowserChecker(check).Check(CommandArgs{Browser: "chrome", Device: "laptop", TestId: "t1"})
+	if string(got.Args["retry"]) != `{"count":0,"intervalMs":0}` || string(got.Args["capturePayloads"]) != "false" || string(got.Args["blockedRequests"]) != `""` {
+		t.Fatalf("args = retry %s, capturePayloads %s, blockedRequests %s; want all off", got.Args["retry"], got.Args["capturePayloads"], got.Args["blockedRequests"])
+	}
+}
