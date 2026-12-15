@@ -20,7 +20,6 @@ type browserChecker struct {
 	testBody map[string]interface{}
 	timers   map[string]float64
 	attrs    pcommon.Map
-	CmdArgs  CommandArgs
 }
 
 // getTimers implements protocolChecker.
@@ -125,21 +124,22 @@ func browserVariables(variables []BrowserVariable) []map[string]string {
 // carry secrets (basic auth, variables): never log them.
 func (checker *browserChecker) runBrowserTest(args CommandArgs) (string, error) {
 	cmdArgs := map[string]interface{}{
-		"variables":                browserVariables(checker.c.Request.BrowserPayload.Variables),
-		"browser":                  args.Browser,
-		"device":                   args.Device,
-		"region":                   args.Region,
-		"testId":                   args.TestId,
-		"captureEndpoint":          args.CaptureEndpoint,
-		"projectUID":               checker.c.AccountUID,
-		"id":                       checker.c.Id,
-		"accountKey":               checker.c.AccountKey,
-		"proto":                    checker.c.Proto,
-		"url":                      checker.c.Endpoint,
-		"recording":                checker.c.Request.Recording,
-		"screenshots":              checker.c.Request.TakeScreenshots,
-		"ignoreCertificateErrors":  checker.c.Request.HTTPPayload.IgnoreServerCertificateError,
-		"proxyServer":              checker.c.Request.HTTPPayload.Proxy.URL,
+		"variables":               browserVariables(checker.c.Request.BrowserPayload.Variables),
+		"browser":                 args.Browser,
+		"device":                  args.Device,
+		"region":                  args.Region,
+		"testId":                  args.TestId,
+		"captureEndpoint":         args.CaptureEndpoint,
+		"projectUID":              checker.c.AccountUID,
+		"id":                      checker.c.Id,
+		"accountKey":              checker.c.AccountKey,
+		"proto":                   checker.c.Proto,
+		"url":                     checker.c.Endpoint,
+		"recording":               checker.c.Request.Recording,
+		"screenshots":             checker.c.Request.TakeScreenshots,
+		"ignoreCertificateErrors": checker.c.Request.HTTPPayload.IgnoreServerCertificateError,
+		// The worker reads "proxy-server" (Chrome's flag name).
+		"proxy-server":             checker.c.Request.HTTPPayload.Proxy.URL,
 		"timezone":                 checker.c.Request.Timezone,
 		"language":                 checker.c.Request.Language,
 		"username":                 checker.c.Request.HTTPPayload.Authentication.Basic.Username,
@@ -196,10 +196,11 @@ func (checker *browserChecker) runBrowserTest(args CommandArgs) (string, error) 
 	return reply, nil
 }
 
-// Check asks browser-hub to start the test. The worker reports the test's
-// own result; this only says whether it was started.
-func (checker *browserChecker) Check() testStatus {
-	args := checker.CmdArgs
+// Check asks browser-hub to start the test for one browser and device
+// (args). The worker reports the test's own result; this only says whether
+// it was started. A check's browsers and devices start concurrently from one
+// checker, so the arguments are passed, never stored on it.
+func (checker *browserChecker) Check(args CommandArgs) testStatus {
 	reply, err := checker.runBrowserTest(args)
 	if err != nil {
 		slog.Error("browser test not started",
