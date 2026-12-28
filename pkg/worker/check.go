@@ -374,6 +374,22 @@ func (cs *CheckState) update() {
 		cs.timerStop()
 	}
 
+	logs := make([]string, 0)
+	if c.IsPreviewRequest {
+		err := cs.fire(&logs)
+		if err != nil {
+			slog.Error("error firing", slog.String("error", err.Error()))
+		}
+		return
+	}
+
+	// The schedule below divides by the interval. The receive loop drops updates without one;
+	// this keeps any other caller from panicking.
+	if c.IntervalSeconds <= 0 {
+		slog.Error("not scheduling a check with no interval", slog.Int("id", c.Id))
+		return
+	}
+
 	diff := time.Now().UTC().UnixMilli() - (c.CreatedAt.UTC().UnixMilli() + 20)
 	interval := int64(c.IntervalSeconds) * 1000
 	fireIn := time.Duration(interval-(diff%interval)) * time.Millisecond
@@ -381,16 +397,6 @@ func (cs *CheckState) update() {
 	intervalDuration := time.Duration(c.IntervalSeconds) * time.Second
 	slog.Info("code change next fire in", slog.String("interval", intervalDuration.String()),
 		slog.String("fireIn", fireIn.String()))
-
-	logs := make([]string, 0)
-	if c.IsPreviewRequest {
-		err := cs.fire(&logs)
-		if err != nil {
-			slog.Error("error firing", slog.String("error", err.Error()))
-		}
-		//RemoveCheck(c.check)
-		return
-	}
 
 	execute := func() {
 		firingLock.Lock()

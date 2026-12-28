@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -268,179 +269,215 @@ func (w *Worker) SubscribeUpdates(topic string, token string) {
 			continue
 		}
 
-		v := SyntheticCheck{}
-		err = json.Unmarshal(msg.Payload, &v)
-		if err != nil {
-			slog.Error("failed to decode json", slog.String("error", err.Error()))
+		w.handleUpdate(topic, msg)
+	}
+}
+
+// handleUpdate handles one message from the location's job topic. A panic in it is recovered and
+// the message acked: unrecovered, the panic kills the agent, systemd restarts it, and the broker
+// hands the same message back first, so one bad message keeps a whole location down.
+func (w *Worker) handleUpdate(topic string, msg *ws.Msg) {
+	defer w.recoverMessagePanic(msg)
+
+	v := SyntheticCheck{}
+	err := json.Unmarshal(msg.Payload, &v)
+	if err != nil {
+		slog.Error("failed to decode json", slog.String("error", err.Error()))
+		w.consumer.Ack(context.Background(), msg)
+		return
+	}
+	payload := map[string]interface{}{
+		"Not":        w.cfg.Hostname,
+		"Action":     "unsub",
+		"Id":         v.Id,
+		"AccountUID": v.AccountUID,
+		"topic":      topic,
+	}
+	if v.Action == opsaiSessionStartAction {
+		// Starting the task can take seconds; keep the receive loop free.
+		go func(v SyntheticCheck, msg *ws.Msg) {
+			defer w.recoverMessagePanic(msg)
+			if err := startOpsAISession(context.Background(), os.Getenv("BROWSER_HUB_URL"), v.Result); err != nil {
+				slog.Error("failed to start OpsAI Browser Test session", slog.String("error", err.Error()))
+			}
+			if err := w.consumer.Ack(context.Background(), msg); err != nil {
+				slog.Error("failed to ack the msg", slog.String("error", err.Error()))
+			}
+		}(v, msg)
+		return
+	}
+	if v.Action == "mcp-k8s" {
+		command, ok := v.Result["command"].(string)
+		if !ok {
+			slog.Error("mcp-k8s request carries no command", slog.Int("id", v.Id))
 			w.consumer.Ack(context.Background(), msg)
-			continue
+			return
 		}
-		payload := map[string]interface{}{
-			"Not":        w.cfg.Hostname,
-			"Action":     "unsub",
-			"Id":         v.Id,
-			"AccountUID": v.AccountUID,
-			"topic":      topic,
+
+		// Honour the caller's deadline when it sends one, so our timeout
+		// cannot outlast the window it is still listening in.
+		budget := 0
+		if raw, ok := v.Result["timeout_seconds"].(float64); ok {
+			budget = int(raw)
 		}
-		if v.Action == opsaiSessionStartAction {
-			// Starting the task can take seconds; keep the receive loop free.
-			go func(v SyntheticCheck, msg *ws.Msg) {
-				if err := startOpsAISession(context.Background(), os.Getenv("BROWSER_HUB_URL"), v.Result); err != nil {
-					slog.Error("failed to start OpsAI Browser Test session", slog.String("error", err.Error()))
+
+		// Run the command off the receive loop, the same way preview
+		// requests are handled below. Executing it inline meant one slow
+		// kubectl stalled every request queued behind it, so a burst of
+		// callers all timed out waiting on work that had not even started.
+		go func(v SyntheticCheck, msg *ws.Msg, command string, budget int, payload map[string]interface{}) {
+			defer w.recoverMessagePanic(msg)
+			mcpExecSem <- struct{}{}
+			defer func() { <-mcpExecSem }()
+
+			slog.Debug("executing kubectl command", slog.String("command", command))
+			stdout, err := k8s.NewExecutor().ExecuteWithTimeout(command, budget)
+			if err != nil {
+				slog.Error("failed to execute kubectl command",
+					slog.Int("id", v.Id), slog.String("error", err.Error()))
+				if stdout == "" {
+					stdout = err.Error()
 				}
-				if err := w.consumer.Ack(context.Background(), msg); err != nil {
-					slog.Error("failed to ack the msg", slog.String("error", err.Error()))
-				}
-			}(v, msg)
-			continue
-		}
-		if v.Action == "mcp-k8s" {
-			command, ok := v.Result["command"].(string)
-			if !ok {
-				slog.Error("mcp-k8s request carries no command", slog.Int("id", v.Id))
-				w.consumer.Ack(context.Background(), msg)
-				continue
 			}
 
-			// Honour the caller's deadline when it sends one, so our timeout
-			// cannot outlast the window it is still listening in.
-			budget := 0
-			if raw, ok := v.Result["timeout_seconds"].(float64); ok {
-				budget = int(raw)
+			// Always reply, even when stdout is empty. Leaving "result"
+			// unset made the caller's type assertion fail, which it
+			// reported as an empty success rather than as the real output.
+			payload["result"] = map[string]interface{}{
+				"stdout": stdout,
 			}
 
-			// Run the command off the receive loop, the same way preview
-			// requests are handled below. Executing it inline meant one slow
-			// kubectl stalled every request queued behind it, so a burst of
-			// callers all timed out waiting on work that had not even started.
-			go func(v SyntheticCheck, msg *ws.Msg, command string, budget int, payload map[string]interface{}) {
-				mcpExecSem <- struct{}{}
-				defer func() { <-mcpExecSem }()
+			w.produceMessage(v.AccountUID, topic+"-unsubscribe", msg.Key, payload)
+			if err := w.consumer.Ack(context.Background(), msg); err != nil {
+				slog.Error("failed to ack the msg", slog.String("error", err.Error()))
+			}
+		}(v, msg, command, budget, payload)
+		return
+	} else {
+		if v.IsPreviewRequest {
+			slog.Info("received preview request",
+				slog.String("accountUID", v.AccountUID),
+				slog.Int("Id", v.Id))
+			// Process preview requests asynchronously
+			go func(check SyntheticCheck, msg *ws.Msg) {
+				defer w.recoverMessagePanic(msg)
+				result, err := w.DirectRun(check)
+				slog.Info("running preview test",
+					slog.String("accountUID", check.AccountUID),
+					slog.Int("Id", check.Id))
 
-				slog.Debug("executing kubectl command", slog.String("command", command))
-				stdout, err := k8s.NewExecutor().ExecuteWithTimeout(command, budget)
 				if err != nil {
-					slog.Error("failed to execute kubectl command",
-						slog.Int("id", v.Id), slog.String("error", err.Error()))
-					if stdout == "" {
-						stdout = err.Error()
-					}
+					slog.Error("failed to run preview test",
+						slog.String("accountUID", check.AccountUID),
+						slog.Int("Id", check.Id),
+						slog.String("error", err.Error()))
+					slog.Info("empty result will be sent")
 				}
 
-				// Always reply, even when stdout is empty. Leaving "result"
-				// unset made the caller's type assertion fail, which it
-				// reported as an empty success rather than as the real output.
-				payload["result"] = map[string]interface{}{
-					"stdout": stdout,
-				}
-
-				w.produceMessage(v.AccountUID, topic+"-unsubscribe", msg.Key, payload)
-				if err := w.consumer.Ack(context.Background(), msg); err != nil {
+				// Ack the message
+				err = w.consumer.Ack(context.Background(), msg)
+				if err != nil {
 					slog.Error("failed to ack the msg", slog.String("error", err.Error()))
 				}
-			}(v, msg, command, budget, payload)
-			continue
-		} else {
+
+				// Send preview result
+				w.sendPreview(check.AccountUID, check.Id, "preview", result)
+			}(v, msg)
+
+			// Continue processing other messages immediately
+			return
+		}
+
+		if v.Action == "create" {
+			v.Action = "update"
+		}
+
+		if v.Action == "update" && v.IntervalSeconds <= 0 {
+			// Every scheduled check has an interval; without one the next run can't be
+			// computed (CheckState.update divides by it).
+			slog.Error("dropping an update with no interval", slog.Int("id", v.Id), slog.String("key", msg.Key))
+			if err := w.consumer.Ack(context.Background(), msg); err != nil {
+				slog.Error("failed to ack message", slog.String("error", err.Error()))
+			}
+			return
+		}
+
+		if v.Action != "update" && v.Action != "delete" {
+			// Not the payload: a check can carry secrets (basic auth, browser variables).
+			slog.Info("invalid action message", slog.String("action", v.Action), slog.String("key", msg.Key))
+			err := w.consumer.Ack(context.Background(), msg)
+			if err != nil {
+				slog.Error("failed to ack message", slog.String("error", err.Error()))
+			}
+			return
+		}
+		oldMsg, ok := w.GetMessage(msg.Key)
+
+		if ok && oldMsg.MsgId == msg.MsgId {
+			slog.Info(fmt.Sprintf("[%d] job refresh key:%s ", v.Id, msg.Key))
+		} else if ok && oldMsg.MsgId != msg.MsgId {
+			slog.Info("job update", slog.String("key", msg.Key))
+			err := w.consumer.Ack(context.Background(), oldMsg)
+			if err != nil {
+				slog.Error("failed to ack message", slog.String("error", err.Error()))
+			}
+		} else if !ok {
+			if v.Action == "update" {
+				slog.Info("job assigned update", slog.Int("id", v.Id),
+					slog.String("key", msg.Key))
+			} else {
+				slog.Info("job assign delete", slog.Int("id", v.Id),
+					slog.String("key", msg.Key))
+			}
+		}
+
+		if v.Action == "update" {
+			w.SetMessage(msg.Key, msg)
 			if v.IsPreviewRequest {
-				slog.Info("received preview request",
-					slog.String("accountUID", v.AccountUID),
-					slog.Int("Id", v.Id))
-				// Process preview requests asynchronously
-				go func(check SyntheticCheck, msg *ws.Msg) {
-					result, err := w.DirectRun(check)
-					slog.Info("running preview test",
-						slog.String("accountUID", check.AccountUID),
-						slog.Int("Id", check.Id))
-
-					if err != nil {
-						slog.Error("failed to run preview test",
-							slog.String("accountUID", check.AccountUID),
-							slog.Int("Id", check.Id),
-							slog.String("error", err.Error()))
-						slog.Info("empty result will be sent")
-					}
-
-					// Ack the message
-					err = w.consumer.Ack(context.Background(), msg)
-					if err != nil {
-						slog.Error("failed to ack the msg", slog.String("error", err.Error()))
-					}
-
-					// Send preview result
-					w.sendPreview(check.AccountUID, check.Id, "preview", result)
-				}(v, msg)
-
-				// Continue processing other messages immediately
-				continue
-			}
-
-			if v.Action == "create" {
-				v.Action = "update"
-			}
-
-			if v.Action != "update" && v.Action != "delete" {
-				// Not the payload: a check can carry secrets (basic auth, browser variables).
-				slog.Info("invalid action message", slog.String("action", v.Action), slog.String("key", msg.Key))
 				err := w.consumer.Ack(context.Background(), msg)
 				if err != nil {
-					slog.Error("failed to ack message", slog.String("error", err.Error()))
-				}
-				continue
-			}
-			oldMsg, ok := w.GetMessage(msg.Key)
-
-			if ok && oldMsg.MsgId == msg.MsgId {
-				slog.Info(fmt.Sprintf("[%d] job refresh key:%s ", v.Id, msg.Key))
-			} else if ok && oldMsg.MsgId != msg.MsgId {
-				slog.Info("job update", slog.String("key", msg.Key))
-				err := w.consumer.Ack(context.Background(), oldMsg)
-				if err != nil {
-					slog.Error("failed to ack message", slog.String("error", err.Error()))
-				}
-			} else if !ok {
-				if v.Action == "update" {
-					slog.Info("job assigned update", slog.Int("id", v.Id),
-						slog.String("key", msg.Key))
-				} else {
-					slog.Info("job assign delete", slog.Int("id", v.Id),
-						slog.String("key", msg.Key))
+					slog.Error("ack msg failed", slog.String("error", err.Error()))
 				}
 			}
 
-			if v.Action == "update" {
-				w.SetMessage(msg.Key, msg)
-				if v.IsPreviewRequest {
-					err := w.consumer.Ack(context.Background(), msg)
-					if err != nil {
-						slog.Error("ack msg failed", slog.String("error", err.Error()))
-					}
-				}
-
-				//if !refresh {
-				if !v.IsPreviewRequest {
-					w.produceMessage(v.AccountUID, topic+"-unsubscribe", msg.Key, map[string]interface{}{
-						"Not":        w.cfg.Hostname,
-						"Action":     "unsub",
-						"Id":         v.Id,
-						"AccountUID": v.AccountUID,
-					})
-				}
-				checkState := w.getCheckState(v)
-				checkState.update()
-				//}
-				continue
+			//if !refresh {
+			if !v.IsPreviewRequest {
+				w.produceMessage(v.AccountUID, topic+"-unsubscribe", msg.Key, map[string]interface{}{
+					"Not":        w.cfg.Hostname,
+					"Action":     "unsub",
+					"Id":         v.Id,
+					"AccountUID": v.AccountUID,
+				})
 			}
-
-			// handle delete
-			w.DeleteMessage(msg.Key)
+			checkState := w.getCheckState(v)
+			checkState.update()
+			//}
+			return
 		}
-		w.produceMessage(v.AccountUID, topic+"-unsubscribe", msg.Key, payload)
-		err = w.consumer.Ack(context.Background(), msg)
-		if err != nil {
-			slog.Error("failed to ack the msg", slog.String("error", err.Error()))
-		}
-		slog.Info("job removed", slog.String("key", msg.Key))
-		w.removeCheckState(&v)
+
+		// handle delete
+		w.DeleteMessage(msg.Key)
+	}
+	w.produceMessage(v.AccountUID, topic+"-unsubscribe", msg.Key, payload)
+	err = w.consumer.Ack(context.Background(), msg)
+	if err != nil {
+		slog.Error("failed to ack the msg", slog.String("error", err.Error()))
+	}
+	slog.Info("job removed", slog.String("key", msg.Key))
+	w.removeCheckState(&v)
+}
+
+// recoverMessagePanic, deferred, recovers a panic while handling msg, logs it with its stack and
+// acks msg so it is not redelivered.
+func (w *Worker) recoverMessagePanic(msg *ws.Msg) {
+	recovered := recover()
+	if recovered == nil {
+		return
+	}
+	slog.Error("recovered a panic while handling a message; dropping the message",
+		slog.String("key", msg.Key), slog.Any("panic", recovered), slog.String("stack", string(debug.Stack())))
+	if err := w.consumer.Ack(context.Background(), msg); err != nil {
+		slog.Error("failed to ack the msg", slog.String("error", err.Error()))
 	}
 }
 
